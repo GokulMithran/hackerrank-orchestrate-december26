@@ -63,3 +63,14 @@ def test_partial_trace_write_is_not_resumed(tmp_path):
     calls = []
     run_batch(REQS[:1], trace_dir=tmp_path, fp=FP, case_fn=ok_case(calls), log=lambda *_: None, plan_to_row=row)
     assert calls == ["case_1"]
+
+
+def test_write_output_roundtrips_quotes_and_newlines(tmp_path):
+    import csv as _csv
+    import config
+    from runner import write_output
+    row = {h: "[]" for h in config.OUTPUT_HEADER}
+    row.update(case_id="case_1", unallocated_budget_usd="5", rationale='He said "fund ad_1",\nthen stop.')
+    write_output([{"row": row}], tmp_path / "o.csv")
+    got = list(_csv.DictReader(open(tmp_path / "o.csv", encoding="utf-8", newline="")))
+    assert got == [row]

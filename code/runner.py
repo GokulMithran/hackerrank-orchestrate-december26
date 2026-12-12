@@ -123,5 +123,12 @@ def run_batch(requests: list[dict[str, str]], *, trace_dir: Path, fp: dict[str, 
 
 
 def write_output(traces: list[dict[str, Any]], path: Path) -> None:
-    from output.writer import write_rows
-    write_rows([t["row"] for t in traces], path)
+    """Rows were produced by output.writer.plan_to_row when each case finished; write them in input order."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=config.OUTPUT_HEADER, lineterminator="\n", extrasaction="raise")
+        w.writeheader()
+        for t in traces:
+            w.writerow(t["row"])
+    os.replace(tmp, path)
