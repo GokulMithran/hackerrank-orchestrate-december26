@@ -1,0 +1,16 @@
+# local / generated (keep out of version control per AGENTS.md + SUBMISSION.md)
+log.txt
+agent-trace/
+*.zip
+/output.csv
+submission-stage/
+code/.ledger/
+code/.cache/
+code/.env
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.serena/
+.claude/settings.local.json
