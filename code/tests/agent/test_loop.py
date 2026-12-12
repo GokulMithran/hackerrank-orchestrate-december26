@@ -7,6 +7,9 @@ from tests.agent.stub_engine import StubEngine
 
 FINAL_OK = dict(rationale="Fund ad_1 in Seattle; ad_2 fails the uninstall limit.", comparisons=[],
                 creative_recommendations=[], evidence_notes=[{"source_id": "outcome-report_ad_1", "detail": "10 orders"}])
+OPENING_PROPOSAL = {"status": "proposed", "comparison_id": None, "arms": ["current", "new opening"],
+                    "varied": ["opening shot"], "held_fixed": ["audience and CTA"],
+                    "decision_rule": "Prefer lower cost per fulfilled order when uninstall rate passes its limit."}
 
 
 def test_plain_case_path_and_engine_numbers():
@@ -25,7 +28,7 @@ def test_plain_case_path_and_engine_numbers():
 
 def test_different_tool_paths_video_question():
     eng = StubEngine("Propose a single opening-shot test with a timestamp for the Seattle video.")
-    final = dict(FINAL_OK, creative_recommendations=[{"ad_variant_id": "ad_1", "element": "video opening",
+    final = dict(FINAL_OK, comparisons=[OPENING_PROPOSAL], creative_recommendations=[{"ad_variant_id": "ad_1", "element": "video opening",
                                                       "proposed_change": "Open with the phone shot.",
                                                       "reference": "00:03–00:04", "reason": "CTA clicks peak there",
                                                       "source_id": "video-segment_5"}])
@@ -68,7 +71,7 @@ def test_uncited_id_triggers_revision_then_accepts():
 
 def test_malformed_then_exhausted_falls_back():
     eng = StubEngine()
-    prov = FakeProvider([reply("I think ad_1."), reply("Still thinking."), reply("Done."), reply("x")])
+    prov = FakeProvider([reply("I think ad_1."), reply("Still thinking."), reply("Done."), reply("x"), reply("y"), reply("z"), reply("w")])
     r = run_case("case_900", prov, eng)
     assert r.degraded and r.stop_reason == "no_submission"
     assert r.plan.allocations[0].amount == Decimal("55")      # fallback uses engine plan, nothing invented
@@ -107,3 +110,163 @@ def test_missing_media_reported_unavailable():
     r = run_case("case_900", prov, eng)
     vm = [e for e in r.trace if e.name == "view_media"][0]
     assert vm.result_summary["ok"] is False and "media_unavailable" in vm.result_summary["error"]
+
+
+def test_cross_asset_timestamp_rejected():
+    eng = StubEngine()
+    bad = dict(FINAL_OK, creative_recommendations=[
+        {"ad_variant_id": "ad_2", "element": "opening", "proposed_change": "Show the product here.",
+         "reference": "00:03–00:04", "source_id": "video-segment_5"}])
+    prov = FakeProvider([reply("", tool("list_candidates")),
+                         reply("", tool("get_video_segments", delivery_id="delivery_ad_1_scope_1")),
+                         reply("", tool("submit_policy", policy={})), reply("", tool("submit_final", **bad)),
+                         reply("", tool("submit_final", **FINAL_OK))])
+    result = run_case("case_900", prov, eng)
+    assert not result.degraded and not result.plan.creative_recommendations
+    assert any("matching evidence" in str(e.result_summary) for e in result.trace if e.kind == "validate")
+
+
+def test_repeated_tools_have_a_model_turn_limit():
+    prov = FakeProvider([reply("", tool("unknown_tool")) for _ in range(20)])
+    result = run_case("case_900", prov, StubEngine(), max_tool_calls=1, max_revisions=1)
+    assert result.degraded and result.stop_reason == "model_turn_budget"
+    assert result.llm_calls == 5
+
+
+def test_fallback_withholds_unverified_fixed_reservation():
+    result = run_case("case_900", FakeProvider([RuntimeError()]),
+                      StubEngine("Which fixed reservation should we book? No partial blocks."))
+    assert not result.plan.allocations and result.plan.unallocated == Decimal("100")
+
+
+def test_real_engine_path_replans_when_candidate_is_pending():
+    from agent.engine_api import Engine
+    from output.contract import validate_row
+    from output.writer import plan_to_row
+    eng = Engine()
+
+    def next_action(messages):
+        raw = messages[-1]["content"][0]["content"][0]["text"]
+        rows = json.loads(raw)["candidates"]
+        pending = next(c for c in rows if c["secondary"]["status"] == "pending")
+        return reply("", tool("get_funnel", delivery_id=pending["delivery_ids"][0]), tool("get_comparisons"))
+
+    prov = FakeProvider([reply("", tool("list_candidates")), next_action, reply("", tool("submit_policy", policy={})),
+                         reply("", tool("submit_final", rationale="The settled in-limit placements use the stated caps.",
+                                        comparisons=[OPENING_PROPOSAL, {
+                                            "status": "analyzed", "comparison_id": "ab-test_01",
+                                            "arms": ["arm_01", "arm_02"], "varied": ["media"],
+                                            "held_fixed": ["audience"], "finding": "The Boston text arm passes."}],
+                                        creative_recommendations=[], evidence_notes=[]))])
+    result = run_case("case_01", prov, eng)
+    assert not result.degraded and result.tool_path == [
+        "list_candidates", "get_funnel", "get_comparisons", "submit_policy", "submit_final"]
+    assert sum(a.amount for a in result.plan.allocations) == Decimal("165")
+    assert validate_row(plan_to_row(result.plan)) == []
+    assert any(source.startswith("ab-test_") for source in result.retrieved_ids)
+    assert not any(source.startswith("arm_") for source in result.retrieved_ids)
+
+
+def test_final_validation_identifies_missing_arrays_and_overlong_rationale():
+    from agent.assemble import validate_final
+    from agent.tools import ToolRegistry
+    eng = StubEngine()
+    registry = ToolRegistry(eng, eng.load("case_900"))
+    bad = {k: v for k, v in FINAL_OK.items() if k != "comparisons"}
+    bad["rationale"] = "a" * 901
+    errors = validate_final(bad, registry)
+    assert any("missing comparisons" in msg for msg in errors)
+    assert any("901 characters" in msg and "900" in msg for msg in errors)
+
+
+def test_copy_quote_requires_retrieved_catalog_ad_id():
+    from agent.assemble import validate_final
+    from agent.tools import ToolRegistry
+    eng = StubEngine()
+    registry = ToolRegistry(eng, eng.load("case_900"))
+    registry.t_list_candidates()
+    registry.t_get_creative("ad_1")
+    registry.t_submit_policy({})
+    recommendation = {"ad_variant_id": "ad_1", "element": "copy",
+                      "proposed_change": "Retain the opening line.",
+                      "reference": "Copy line: 'Order ahead in the app.'", "source_id": "outcome-report_ad_1"}
+    final = dict(FINAL_OK, creative_recommendations=[recommendation])
+    assert any("retrieved ad ID" in msg for msg in validate_final(final, registry))
+    recommendation["source_id"] = "ad_1"
+    assert validate_final(final, registry) == []
+    recommendation["reference"] = 'Copy line: "Order ahead…"'
+    assert validate_final(final, registry) == []
+    recommendation["reference"] = 'Copy line: "Order ahead…" (ad_1)'
+    assert validate_final(final, registry) == []
+    recommendation["reference"] = 'Copy line: "Order ahead…" (ad_2)'
+    assert any("retrieved ad ID" in msg for msg in validate_final(final, registry))
+    recommendation["reference"] = 'Copy line: "Order yesterday…"'
+    assert any("retrieved ad ID" in msg for msg in validate_final(final, registry))
+
+
+def test_catalog_quote_can_omit_decorative_glyphs_but_not_invent_words():
+    from agent.assemble import _contains_catalog_words
+    assert _contains_catalog_words("Also enjoy Free Delivery", "Also enjoy 🚚 Free Delivery")
+    assert not _contains_catalog_words("Also enjoy express Free Delivery", "Also enjoy 🚚 Free Delivery")
+    assert not _contains_catalog_words("Also enjoy 🚀 Free Delivery", "Also enjoy 🚚 Free Delivery")
+
+
+def test_requested_proposal_and_stated_price_are_preserved():
+    from agent.assemble import build_plan, validate_final
+    from agent.tools import ToolRegistry
+    eng = StubEngine("Sketch a two-arm copy test against the $25-per-arm minimum after rollout.")
+    registry = ToolRegistry(eng, eng.load("case_900"))
+    registry.t_list_candidates()
+    result = registry.t_submit_policy({})
+    assert result.ok and result.data["test_feasibility"]["fits_budget"] is False
+    assert any("proposed comparison" in msg for msg in validate_final(FINAL_OK, registry))
+    proposed = dict(FINAL_OK, comparisons=[OPENING_PROPOSAL])
+    assert validate_final(proposed, registry) == []
+    comparison = build_plan(registry, proposed).comparisons[0]
+    assert comparison["estimated_cost_usd"] == 50
+    assert comparison["available_for_test_usd"] == 45
+    assert comparison["fits_budget"] is False
+
+
+def test_requested_still_comparison_requires_both_asset_views():
+    from agent.assemble import validate_final
+    from agent.engine_api import Engine
+    from agent.tools import ToolRegistry
+    eng = Engine()
+    reg = ToolRegistry(eng, eng.load("case_32"))
+    reg.t_get_comparisons()
+    reg.t_submit_policy({})
+    comp = next(iter(reg.comparisons_seen.values()))
+    completed = {"status": "analyzed", "comparison_id": comp.comparison_id,
+                 "arms": [arm.arm_id for arm in comp.arms], "varied": ["image"],
+                 "held_fixed": ["audience"], "finding": "The observed comparison changed flavor and composition."}
+    final = dict(rationale="Use the lower-cost eligible arm.", comparisons=[completed, OPENING_PROPOSAL],
+                 creative_recommendations=[], evidence_notes=[])
+    assert any("comparison stills" in message for message in validate_final(final, reg))
+    for ad_id in sorted({ad_id for arm in comp.arms for ad_id in arm.ad_ids}):
+        assert reg.t_view_media(ad_id).ok
+    assert validate_final(final, reg) == []
+
+
+def test_requested_completed_comparison_and_pending_counts_remain_distinct():
+    from agent.assemble import validate_final
+    from agent.engine_api import Engine
+    from agent.tools import ToolRegistry
+    engine = Engine()
+    registry = ToolRegistry(engine, engine.load("case_01"))
+    registry.t_submit_policy({})
+    final = dict(rationale="The Seattle text result is pending (0 of 28 measured).",
+                 comparisons=[OPENING_PROPOSAL], creative_recommendations=[], evidence_notes=[])
+    assert any("call get_comparisons" in msg for msg in validate_final(final, registry))
+    registry.t_get_comparisons()
+    errors = validate_final(final, registry)
+    assert any("analyzed comparison" in msg for msg in errors)
+    assert any("numerator is unknown" in msg for msg in errors)
+
+
+def test_arm_label_rejection_is_prescriptive_and_revision_budget_allows_recovery():
+    from agent import assemble
+    import inspect, config
+    src = inspect.getsource(assemble.validate_final)
+    assert "bare arm ids" in src and "json.dumps(sorted(arm_ids))" in src
+    assert config.MAX_REVISIONS >= 4

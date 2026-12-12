@@ -6,14 +6,22 @@ evidence registry (ids must have been retrieved for this case) before acceptance
 """
 from __future__ import annotations
 
+import json
 import re
+import unicodedata
 from decimal import Decimal
 from typing import Any
 
 from contracts.models import CandidateMetrics, Plan
+from agent.policy import COMPLETED_TEST, PROPOSE_TEST
 
 ID_RE = re.compile(r"\b(?:ad|scope|delivery|ab-test|arm|outcome-report|secondary-report|ad-limit|video-segment|case)_\d+\b")
-TS_RE = re.compile(r"(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?")
+TS_RE = re.compile(r"(\d{1,2}):([0-5]\d)(?:\.(\d{1,3}))?")
+RATIONALE_CHAR_LIMIT = 900
+STILL_REQUEST = re.compile(r"\b(?:which|the|both|each)\s+(?:existing\s+)?(?:still|image|photo)s?\b", re.I)
+PEER_IDEA = re.compile(r"\b(?:suggest|propose|recommend)\s+(?:one|a|an)\s+(?:idea|angle|lesson)\b"
+                       r"[^.!?]{0,100}\bpeer\b", re.I)
+PENDING_ZERO = re.compile(r"\b(?:pending|unsettled)\b[^.;]{0,100}\b0\s*(?:of|out of|/)\s*\d+\b", re.I)
 
 
 def _num(d: Decimal | None):
@@ -30,22 +38,75 @@ def _ts_ms(s: str) -> list[int]:
     return out
 
 
+def _contains_catalog_words(quote: str, copy: str) -> bool:
+    quoted = " ".join(quote.casefold().split())
+    catalog = " ".join(copy.casefold().split())
+    if not quoted:
+        return False
+    if quoted in catalog:
+        return True
+    # Allow a text-only excerpt of catalog copy that includes decorative emoji.
+    text_only = "".join(" " if unicodedata.category(char) == "So" else char
+                        for char in catalog if char not in "\ufe0e\ufe0f\u200d")
+    return quoted in " ".join(text_only.split())
+
+
 def validate_final(final: dict[str, Any], reg) -> list[str]:
     errs: list[str] = []
+    arrays = ("comparisons", "creative_recommendations", "evidence_notes")
+    required = {*arrays, "rationale"}
+    if missing := required - set(final):
+        errs.append(f"missing {', '.join(sorted(missing))}; provide [] for any unused arrays")
+    if extra := set(final) - required:
+        errs.append(f"unexpected fields: {', '.join(sorted(extra))}")
+    rationale = final.get("rationale")
+    if not isinstance(rationale, str) or not rationale.strip():
+        errs.append("rationale must be nonempty text")
+    elif len(rationale.strip()) > RATIONALE_CHAR_LIMIT:
+        errs.append(f"rationale has {len(rationale.strip())} characters; shorten it to {RATIONALE_CHAR_LIMIT} and move comparison details into comparisons")
+    for field in arrays:
+        if field in final and (not isinstance(final[field], list) or len(final[field]) > 24
+                               or any(not isinstance(item, dict) for item in final[field])):
+            errs.append(f"{field} must be an array of up to 24 objects")
+    if errs:
+        return errs
+    if PROPOSE_TEST.search(reg.ctx.request.question) and not any(
+            item.get("status") == "proposed" for item in final["comparisons"]):
+        errs.append("the request asks for a proposed test; add a proposed comparison object with arms, varied, held_fixed and decision_rule")
+    if COMPLETED_TEST.search(reg.ctx.request.question):
+        if not reg.comparisons_retrieved:
+            errs.append("the request asks about a completed test; call get_comparisons to check what was available")
+        elif reg.comparisons_seen and not any(item.get("status") == "analyzed" for item in final["comparisons"]):
+            errs.append("include the retrieved completed test as an analyzed comparison, separate from any proposed test")
+    if PEER_IDEA.search(reg.ctx.request.question) and not final["creative_recommendations"]:
+        errs.append("the request asks for an idea from a peer creative; add a recommendation with its evidence source")
     known_ads = reg.known["ads"] | {a.ad_id for a in reg.ctx.peer_ads}
     for n in final.get("evidence_notes", []):
+        if not isinstance(n.get("detail"), str) or not n["detail"].strip():
+            errs.append("evidence notes require a nonempty detail")
         if n.get("source_id") not in reg.registry:
             errs.append(f"evidence source_id {n.get('source_id')!r} was not retrieved for this case")
     for c in final.get("comparisons", []):
+        if any(not isinstance(c.get(k), list) or not c[k] or any(
+                not isinstance(s, str) or not s.strip() for s in c[k]) for k in ("arms", "varied", "held_fixed")):
+            errs.append("comparison arms, varied and held_fixed need nonempty string lists")
+            continue
         st = c.get("status")
         if st == "analyzed":
             comp = reg.comparisons_seen.get(c.get("comparison_id"))
             if comp is None:
                 errs.append(f"analyzed comparison {c.get('comparison_id')!r} not among retrieved completed comparisons")
                 continue
+            if STILL_REQUEST.search(reg.ctx.request.question):
+                ads = {ad_id for arm in comp.arms for ad_id in arm.ad_ids
+                       if ad_id in reg.ctx.ads and reg.ctx.ads[ad_id].media_path.lower().endswith(
+                           (".jpg", ".jpeg", ".png", ".webp"))}
+                if missing_assets := ads - reg.media_attempts:
+                    errs.append(f"inspect the comparison stills with view_media before describing them: {sorted(missing_assets)}")
             arm_ids = {a.arm_id for a in comp.arms}
-            if set(c.get("arms", [])) != arm_ids:
-                errs.append(f"{comp.comparison_id}: arms must be exactly {sorted(arm_ids)}")
+            if set(c["arms"]) != arm_ids or len(c["arms"]) != len(arm_ids):
+                errs.append(f"{comp.comparison_id}: set \"arms\" to exactly {json.dumps(sorted(arm_ids))} "
+                            "(bare arm ids, no ad IDs or notes; no extra fields); put ad IDs in varied or finding")
             if not c.get("finding"):
                 errs.append(f"{comp.comparison_id}: analyzed comparison needs a finding")
         elif st == "proposed":
@@ -55,33 +116,63 @@ def validate_final(final: dict[str, Any], reg) -> list[str]:
                 errs.append("proposed comparison needs a decision_rule")
             if len(c.get("arms", [])) < 2:
                 errs.append("proposed comparison needs at least two arms")
+            if reg.policy and reg.policy.test and len(c["arms"]) != reg.policy.test.arms:
+                errs.append("proposed comparison must use the arm count from the assessed test")
         else:
             errs.append(f"comparison status must be analyzed or proposed, got {st!r}")
     for r in final.get("creative_recommendations", []):
+        if any(not isinstance(r.get(k), str) or not r[k].strip() for k in ("element", "proposed_change")):
+            errs.append("creative recommendation needs an element and proposed change")
+            continue
         ad = r.get("ad_variant_id")
         if ad is not None and ad not in known_ads:
             errs.append(f"creative recommendation references unknown ad {ad!r}")
         sid = r.get("source_id")
-        if sid is not None and sid not in reg.registry:
+        if not isinstance(sid, str) or sid not in reg.registry:
             errs.append(f"creative source_id {sid!r} was not retrieved")
+            continue
         ref = r.get("reference") or ""
+        if not isinstance(ref, str):
+            errs.append("creative reference must be text")
+            continue
         ms = _ts_ms(ref)
-        if ms and ad in reg.media_durations:
-            if any(m > reg.media_durations[ad] for m in ms):
-                errs.append(f"timestamp {ref!r} exceeds the video length of {ad}")
-        elif ms and ad and ad not in reg.media_durations and not reg.segments_seen:
-            errs.append(f"timestamp {ref!r} cited without inspecting the video or its segments")
+        if ms:
+            deliveries = {d.delivery_id: d.ad_id for d in reg.ctx.deliveries + reg.ctx.peer_deliveries}
+            matched = [s for delivery, segments in reg.segments_seen.items() if deliveries.get(delivery) == ad
+                       for s in segments if s.segment_report_id == sid]
+            from_segment = any(s.start_ms <= min(ms) <= max(ms) <= s.end_ms for s in matched)
+            from_frames = (sid == ad and ad in reg.media_durations and any(
+                t is not None and min(ms) <= t <= max(ms) for t in reg.viewed.get(ad, ())))
+            if len(ms) > 2 or ms != sorted(ms) or not (from_segment or from_frames) or (
+                    ad in reg.media_durations and max(ms) > reg.media_durations[ad]):
+                errs.append(f"use one timestamp or one range for the proposed edit, with matching evidence from {ad}; "
+                            "put other observed windows in the comparison finding")
+        elif ref.lower().startswith("copy line:"):
+            ad_record = reg.ctx.ads.get(sid)
+            if ad_record is None:
+                ad_record = next((a for a in reg.ctx.peer_ads if a.ad_id == sid), None)
+            quote = ref.partition(":")[2].strip()
+            quote = re.sub(rf"\s+\({re.escape(sid)}\)$", "", quote)
+            quote = quote.strip().strip("'\"“”‘’")
+            quote = re.sub(r"(?:…|\.{3})$", "", quote).rstrip()
+            if ad_record is None or not _contains_catalog_words(quote, ad_record.ad_copy or ""):
+                errs.append("quote the observed copy and use its retrieved ad ID as source_id")
+        elif ad is not None and sid == ad and ad not in reg.creative_seen and ad not in reg.viewed:
+            errs.append(f"inspect creative {ad} before citing it")
     rat = final.get("rationale") or ""
     if not rat.strip():
         errs.append("rationale is empty")
+    described_arms = {arm.arm_id for comp in reg.comparisons_seen.values() for arm in comp.arms}
     for tok in set(ID_RE.findall(rat)):
-        if tok not in reg.registry and tok not in known_ads:
+        if tok not in reg.registry and tok not in known_ads and tok not in described_arms:
             errs.append(f"rationale mentions {tok} which was not retrieved for this case")
     funded = {a.ad_id for a in reg.solve_result.allocations} if reg.solve_result else set()
-    blocked = {c.ad_id for c in reg.cands() if not c.fundable} - funded
-    m = re.search(r"\b(?:fund|book|use|keep|choose)\s+(ad_\d+)", rat, re.I)
-    if m and m.group(1) in blocked:
-        errs.append(f"rationale recommends {m.group(1)} but the engine did not fund it")
+    for ad in re.findall(r"(?:^|[.!?]\s+)\s*(?:fund|book|use|keep|choose)\s+(ad_\d+)", rat, re.I):
+        if ad not in funded:
+            errs.append(f"rationale recommends {ad} but the engine did not fund it")
+    if PENDING_ZERO.search(rat) and any(
+            c.secondary.status == "pending" for c in reg.cands()):
+        errs.append("the pending secondary numerator is unknown; do not report zero resolved observations")
     return errs
 
 
@@ -115,8 +206,9 @@ def engine_evidence(reg) -> list[dict[str, str]]:
                 refs.append({"source_id": i, "detail": f"Evidence for funded {c.ad_id} in {c.scope_id}: "
                                                        f"{c.outcomes} qualifying outcomes on ${_num(c.spend)}; "
                                                        f"{c.secondary.name} {c.secondary.numerator}/{c.secondary.denominator}"})
+    reservations = {r.source_id for r in (reg.solve_result.reservations or ())} if reg.solve_result else set()
     for l in reg.limits():
-        if l.role == "current" and any(l.ad_id == a and l.scope_id == s for a, s in funded):
+        if l.role == "current" and (l.limit_id in reservations or (l.ad_id, l.scope_id) in funded):
             refs.append({"source_id": l.limit_id, "detail": f"{l.ad_id} in {l.scope_id} capped at ${_num(l.max_spend)}: {l.reason}"})
     return refs
 
@@ -125,23 +217,88 @@ def build_plan(reg, final: dict[str, Any] | None) -> Plan:
     res = reg.solve_result
     eligible = {s.scope_id for s in reg.ctx.scopes if s.eligible}
     dms = [decision_metric_row(c) for c in reg.cands() if c.scope_id in eligible]
+    for dm in dms:
+        reservation = next((r for r in (res.reservations or ()) if
+                            (r.ad_id, r.scope_id) == (dm["ad_variant_id"], dm["scope"]["scope_id"])), None)
+        if reservation:
+            dm["reservation_projection"] = {
+                "status": "projected", "source_id": reservation.source_id, "price_usd": _num(reservation.price),
+                "qualifying_outcomes": reservation.outcomes,
+                "contribution_per_outcome_usd": _num(reservation.contribution_per_outcome),
+                "net_value_usd": _num(reservation.net_value),
+            }
+        items = [item for item in res.booking_projection
+                 if item.ad_id == dm["ad_variant_id"] and item.scope_id == dm["scope"]["scope_id"]]
+        if items:
+            dm["booking_projection"] = [
+                {"source_id": reg.case_id, "status": "projected", "allocation_usd": _num(item.spend),
+                 "qualifying_outcomes": item.outcomes, "secondary_numerator": item.adverse,
+                 "secondary_denominator": item.adverse_denominator} for item in items]
     refs = engine_evidence(reg)
+    reg.registry.update(r["source_id"] for r in refs)
     comps, creative, rationale = [], [], ""
     if final:
         seen = {r["source_id"] for r in refs}
         refs += [n for n in final.get("evidence_notes", []) if n["source_id"] not in seen]
         creative = [{k: v for k, v in r.items() if v is not None or k == "ad_variant_id"} for r in final.get("creative_recommendations", [])]
+        for r in creative:
+            if (source := r.get("source_id")) and source not in {e["source_id"] for e in refs}:
+                refs.append({"source_id": source, "detail": f"Source for the {r['element']} recommendation."})
         for c in final.get("comparisons", []):
-            c = dict(c)
-            if c.get("status") == "proposed" and reg.policy and reg.policy.test:
+            c = {key: c[key] for key in ("status", "comparison_id", "arms", "varied", "held_fixed",
+                                         "finding", "decision_rule") if key in c}
+            if c["status"] == "analyzed":
+                comparison = reg.comparisons_seen[c["comparison_id"]]
+                c["arms"] = [arm.arm_id for arm in comparison.arms]
+                c["varied"] = comparison.changed_element.splitlines()
+                c["held_fixed"] = comparison.held_fixed.splitlines()
+                c["arm_results"] = [_arm_result(arm) for arm in comparison.arms]
+                for source in (comparison.comparison_id, *(sid for arm in comparison.arms for sid in arm.source_ids)):
+                    if source not in {r["source_id"] for r in refs}:
+                        refs.append({"source_id": source, "detail": f"Assignment or result for {comparison.comparison_id}."})
+            elif reg.policy and reg.policy.test:
+                test = reg.policy.test
                 allocated = sum((a.amount for a in res.allocations), Decimal("0"))
-                f = reg.engine.feasibility(reg.policy.test, reg.ctx.request.budget, allocated, reg.ctx.request.as_of)
-                c.update({"estimated_cost_usd": _num(f.estimated_cost_usd), "available_for_test_usd": _num(f.available_for_test_usd),
-                          "fits_budget": f.fits_budget})
+                f = reg.engine.feasibility(test, reg.ctx.request.budget, allocated, reg.ctx.request.as_of)
+                c["test_terms"] = {"arms": test.arms, "price_per_arm": _num(test.price_per_arm),
+                                   "fees": _num(test.fees), "delivery_days": test.delivery_days,
+                                   "reporting_days": test.reporting_days,
+                                   "result_deadline": test.result_deadline.isoformat() if test.result_deadline else None}
+                if f.estimated_cost_usd is not None:
+                    c.update({"estimated_cost_usd": _num(f.estimated_cost_usd), "available_for_test_usd": _num(f.available_for_test_usd),
+                              "fits_budget": f.fits_budget})
                 if f.fits_deadline is not None:
                     c["fits_deadline"] = f.fits_deadline
             comps.append(c)
         rationale = final.get("rationale", "")
+    if res.reservations is not None:
+        rationale = _signed_reservation_rationale(res)
     return Plan(case_id=reg.case_id, allocations=tuple(res.allocations), unallocated=res.unallocated,
                 decision_metrics=dms, creative_recommendations=creative, comparisons=comps,
                 evidence_refs=refs, rationale=rationale)
+
+
+def _signed_reservation_rationale(result):
+    if result.option_choice is None:
+        return (f"Keep {result.unallocated:.2f} USD unallocated. No applicable signed alternative "
+                "clears the settlement, budget and positive projected outcome or value checks.")
+    chosen = next(offer for offer in result.reservations if offer.source_id == result.option_choice)
+    alternatives = []
+    for offer in result.reservations:
+        detail = f"{offer.ad_id} at {offer.price:.2f} USD projects {offer.outcomes} qualifying outcomes"
+        if offer.net_value is not None:
+            detail += f" and {offer.net_value:.2f} USD net contribution"
+        alternatives.append(detail)
+    return (f"Book {chosen.ad_id} in {chosen.scope_id} at the signed {chosen.price:.2f} USD price "
+            f"under {chosen.source_id}. The settled secondary rate clears the limit. "
+            f"{'; '.join(alternatives)}. Keep {result.unallocated:.2f} USD unallocated.")
+
+
+def _arm_result(arm):
+    from agent.tools import jsonable
+    return {"arm_id": arm.arm_id, "delivery_ids": list(arm.delivery_ids), "spend_usd": _num(arm.spend),
+            "poolable": arm.poolable, "delivery_results": jsonable(arm.by_delivery),
+            "qualifying_outcomes": arm.outcomes,
+            "primary": {"name": arm.primary.name, "value": _num(arm.primary.value), "status": arm.primary.status},
+            "secondary": {"name": arm.secondary.name, "value": _num(arm.secondary.value),
+                          "status": arm.secondary.status, "meets_limit": arm.secondary.meets_limit}}
