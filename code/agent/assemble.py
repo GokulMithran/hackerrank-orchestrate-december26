@@ -167,9 +167,13 @@ def validate_final(final: dict[str, Any], reg) -> list[str]:
         if tok not in reg.registry and tok not in known_ads and tok not in described_arms:
             errs.append(f"rationale mentions {tok} which was not retrieved for this case")
     funded = {a.ad_id for a in reg.solve_result.allocations} if reg.solve_result else set()
-    for ad in re.findall(r"(?:^|[.!?]\s+)\s*(?:fund|book|use|keep|choose)\s+(ad_\d+)", rat, re.I):
-        if ad not in funded:
-            errs.append(f"rationale recommends {ad} but the engine did not fund it")
+    for m in re.finditer(r"\b(?:fund|funded|book|use|keep|choose)\s+(ad_\d+)", rat, re.I):
+        # A negated instruction ("do not fund ad_x") is not a recommendation.
+        if re.search(r"\b(?:not|never|don't|cannot|can't|avoid|without)\s+$", rat[:m.start()], re.I):
+            continue
+        if m[1].lower() not in funded:
+            errs.append(f"rationale recommends {m[1]} but the engine did not fund it; if the evidence disqualifies "
+                        "an ad, call submit_policy with it in excluded_ad_ids so the engine allocation matches")
     if PENDING_ZERO.search(rat) and any(
             c.secondary.status == "pending" for c in reg.cands()):
         errs.append("the pending secondary numerator is unknown; do not report zero resolved observations")

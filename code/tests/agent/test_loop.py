@@ -270,3 +270,16 @@ def test_arm_label_rejection_is_prescriptive_and_revision_budget_allows_recovery
     src = inspect.getsource(assemble.validate_final)
     assert "bare arm ids" in src and "json.dumps(sorted(arm_ids))" in src
     assert config.MAX_REVISIONS >= 4
+
+
+def test_mid_sentence_recommendation_of_unfunded_ad_is_rejected_but_negation_is_fine():
+    eng = StubEngine()
+    bad = dict(FINAL_OK, rationale="The engine allocated ad_1, but I would fund ad_2 because it is cheapest.")
+    prov = FakeProvider([reply("", tool("list_candidates")), reply("", tool("submit_policy", policy={})),
+                         reply("", tool("submit_final", **bad)), reply("", tool("submit_final", **FINAL_OK))])
+    r = run_case("case_900", prov, eng)
+    assert any("did not fund" in str(e.result_summary) for e in r.trace if e.kind == "validate")
+    ok = dict(FINAL_OK, rationale="Do not fund ad_2 because it is blocked; the plan funds ad_1.")
+    prov = FakeProvider([reply("", tool("list_candidates")), reply("", tool("submit_policy", policy={})),
+                         reply("", tool("submit_final", **ok))])
+    assert not run_case("case_900", prov, StubEngine()).degraded
