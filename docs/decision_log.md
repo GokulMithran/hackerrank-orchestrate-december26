@@ -40,3 +40,12 @@ Official pages: challenge ends 13 Dec 2026 12:30 UTC; AI interview must start af
 
 ### D-006 (proposed, 2026-12-12) — Temporal rules T1–T4
 Latest visible snapshot supersedes (counts can decrease, e.g. 140 → 70); a pending latest-visible row means pending even if a later confirmed row exists; limit rows visible by reported_on ≤ as_of, applicable = latest effective_on ≤ as_of; "Next release" rows are future limits. T1/T4 to be confirmed against samples in M1.
+
+### D-007 (lead-approved provisionally, 2026-12-12) — NULL scope cap
+An eligible scope with `max_spend_usd` NULL has no scope-level cap; spend is still bounded by the applicable ad limit, the request policy and the remaining budget. An explicit 0 cap means zero spend. Recorded as an assumption: the engine keeps `allocate.NULL_SCOPE_CAP_MEANS_UNBOOKABLE` as a switch so the alternative reading can be tested, and any contradicting evidence (brief text, sample gold) must be investigated and logged.
+
+### D-008 (lead, 2026-12-12) — Final-run gate and run budget
+The final 500-case run starts only if every gate condition holds: deterministic invariants at 100%; critical mutations detected; sample regression passing or discrepancies documented; semantic checks at ≥95%; pilot fallback rate ≤10%; projected final cost (with retries and margin) ≤$5; checkpoint/resume verified; global and per-case budget enforcement tested; model, prompt, config and code revision frozen; no open critical defects. The aggregate score never overrides a failed invariant. The emergency reserve is not spent automatically. Haiku pilot ≤$0.50 approved; a Sonnet comparison needs separate approval.
+
+### D-009 (agent's call, 2026-12-12) — Agent boundary
+The agent reaches the engine only through `agent/engine_api.py` (EngineAPI protocol), so the agent loop is tested offline against a stub while Codex builds the engine. Allocation amounts always come from the engine; the model's final answer carries only comparisons, creative recommendations, evidence notes and rationale, which are validated against the case's evidence registry before acceptance.
