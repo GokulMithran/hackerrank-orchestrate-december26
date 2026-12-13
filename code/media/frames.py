@@ -6,8 +6,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import subprocess
+import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -63,10 +67,16 @@ def _sha(p: Path) -> str:
 def probe(p: Path) -> Optional[MediaInfo]:
     if not p.exists():
         return None
+    stat = p.stat()
+    return _probe(p, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=256)
+def _probe(p: Path, _modified: int, _size: int) -> Optional[MediaInfo]:
     try:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=width,height,codec_type",
-             "-of", "json", str(p)], capture_output=True, timeout=30, check=True).stdout
+             "-of", "json", str(p)], capture_output=True, timeout=8, check=True).stdout
         j = json.loads(out)
     except (subprocess.SubprocessError, OSError, json.JSONDecodeError):
         return None
@@ -74,8 +84,11 @@ def probe(p: Path) -> Optional[MediaInfo]:
     if not vs:
         return None
     is_video = p.suffix.lower() == ".mp4"
-    dur = j.get("format", {}).get("duration")
-    return MediaInfo(duration_ms=int(float(dur) * 1000) if is_video and dur else None,
+    try:
+        duration = float(j.get("format", {}).get("duration", 0))
+    except (TypeError, ValueError):
+        duration = 0
+    return MediaInfo(duration_ms=int(duration * 1000) if is_video and math.isfinite(duration) and duration > 0 else None,
                      width=int(vs[0].get("width", 0)), height=int(vs[0].get("height", 0)),
                      kind="video" if is_video else "image")
 
@@ -83,7 +96,7 @@ def probe(p: Path) -> Optional[MediaInfo]:
 def _ffmpeg_jpeg(args: list[str]) -> Optional[bytes]:
     try:
         r = subprocess.run(["ffmpeg", "-v", "error", *args, "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "-"],
-                           capture_output=True, timeout=60, check=True)
+                           capture_output=True, timeout=8, check=True)
     except (subprocess.SubprocessError, OSError):
         return None
     return r.stdout if r.stdout[:2] == b"\xff\xd8" else None
@@ -104,12 +117,19 @@ def frames_at(p: Path, ms_list: list[int]) -> list[Frame]:
             continue
         cp = cache / f"{digest[:24]}_{ms}_{FRAME_MAX_W}.jpg"
         if cp.exists():
-            out.append(Frame(ms, cp.read_bytes()))
-            continue
+            data = cp.read_bytes()
+            if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
+                out.append(Frame(ms, data))
+                continue
         data = _ffmpeg_jpeg(["-ss", f"{ms / 1000:.3f}", "-i", str(p), "-frames:v", "1",
                              "-vf", f"scale='min({FRAME_MAX_W},iw)':-2"])
         if data:
-            cp.write_bytes(data)
+            with tempfile.NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False) as target:
+                target.write(data)
+            try:
+                os.replace(target.name, cp)
+            finally:
+                Path(target.name).unlink(missing_ok=True)
             out.append(Frame(ms, data))
     return out
 

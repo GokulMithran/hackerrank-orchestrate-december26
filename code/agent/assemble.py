@@ -13,12 +13,16 @@ from decimal import Decimal
 from typing import Any
 
 from contracts.models import CandidateMetrics, Plan
-from agent.policy import COMPLETED_TEST, PROPOSE_TEST
+from agent.policy import BOOKING_EXPANSION, COMPLETED_TEST, DENIES_SETTLED_ZERO, EXPANSION_CLAIM, PROPOSE_TEST
+from engine.allocate import funded_booking_headroom
 
 ID_RE = re.compile(r"\b(?:ad|scope|delivery|ab-test|arm|outcome-report|secondary-report|ad-limit|video-segment|case)_\d+\b")
 TS_RE = re.compile(r"(\d{1,2}):([0-5]\d)(?:\.(\d{1,3}))?")
+TS_LIKE = re.compile(r"(?<!\d)\d+(?::\d+)+(?:\.\d+)?(?!\d)")
 RATIONALE_CHAR_LIMIT = 900
 STILL_REQUEST = re.compile(r"\b(?:which|the|both|each)\s+(?:existing\s+)?(?:still|image|photo)s?\b", re.I)
+EXACT_COPY_REQUEST = re.compile(
+    r"\b(?:pull|quote|provide|show|cite|give)\b[^.!?]{0,40}\b(?:actual|exact)\s+(?:ad\s+)?(?:copy|wording)\b", re.I)
 PEER_IDEA = re.compile(r"\b(?:suggest|propose|recommend)\s+(?:one|a|an)\s+(?:idea|angle|lesson)\b"
                        r"[^.!?]{0,100}\bpeer\b", re.I)
 PENDING_ZERO = re.compile(r"\b(?:pending|unsettled)\b[^.;]{0,100}\b0\s*(?:of|out of|/)\s*\d+\b", re.I)
@@ -31,11 +35,21 @@ def _num(d: Decimal | None):
     return int(q) if q == q.to_integral_value() else float(q)
 
 
-def _ts_ms(s: str) -> list[int]:
+def _ts_ms(s: str) -> list[int] | None:
     out = []
-    for m, sec, frac in TS_RE.findall(s or ""):
+    for token in TS_LIKE.findall(s):
+        match = TS_RE.fullmatch(token)
+        if match is None:
+            return None
+        m, sec, frac = match.groups()
         out.append((int(m) * 60 + int(sec)) * 1000 + (int((frac + "00")[:3]) if frac else 0))
     return out
+
+
+def _timecode(milliseconds: int) -> str:
+    minutes, remainder = divmod(milliseconds, 60_000)
+    seconds, fraction = divmod(remainder, 1000)
+    return f"{minutes:02d}:{seconds:02d}.{fraction:03d}"
 
 
 def _contains_catalog_words(quote: str, copy: str) -> bool:
@@ -70,8 +84,20 @@ def validate_final(final: dict[str, Any], reg) -> list[str]:
             errs.append(f"{field} must be an array of up to 24 objects")
     if errs:
         return errs
-    if PROPOSE_TEST.search(reg.ctx.request.question) and not any(
-            item.get("status") == "proposed" for item in final["comparisons"]):
+    if BOOKING_EXPANSION.search(reg.ctx.request.question) and EXPANSION_CLAIM.search(rationale):
+        errs.append("the engine adds the booking expansion figures after validation; omit expansion or headroom claims from rationale")
+    proposed = [item for item in final["comparisons"] if item.get("status") == "proposed"]
+    follow_up = reg.settled_zero_follow_up()
+    if follow_up:
+        ad_id, settled_zero = follow_up
+        if not settled_zero and proposed:
+            errs.append(f"the eligible cohort for {ad_id} has no verified settled zero; omit the proposed test")
+        elif settled_zero and not proposed:
+            errs.append(f"the eligible cohort for {ad_id} settled at zero; include the requested follow-up test")
+        elif settled_zero and any(DENIES_SETTLED_ZERO.search(text) for text in (
+                rationale, *(item.get("decision_rule") or "" for item in proposed if isinstance(item.get("decision_rule"), str)))):
+            errs.append(f"the eligible cohort for {ad_id} settled at zero even though cost per outcome is undefined")
+    elif PROPOSE_TEST.search(reg.ctx.request.question) and not proposed:
         errs.append("the request asks for a proposed test; add a proposed comparison object with arms, varied, held_fixed and decision_rule")
     if COMPLETED_TEST.search(reg.ctx.request.question):
         if not reg.comparisons_retrieved:
@@ -86,6 +112,11 @@ def validate_final(final: dict[str, Any], reg) -> list[str]:
             errs.append("evidence notes require a nonempty detail")
         if n.get("source_id") not in reg.registry:
             errs.append(f"evidence source_id {n.get('source_id')!r} was not retrieved for this case")
+    allocations = reg.solve_result.allocations if reg.solve_result else ()
+    cited = {n.get("source_id") for n in final["evidence_notes"] if isinstance(n.get("source_id"), str)}
+    for (ad_id, scope_id), limit_id in reg.current_creative_limits(allocations).items():
+        if limit_id not in cited:
+            errs.append(f"cite the current placement approval {limit_id} for {ad_id} in {scope_id} and explain how its asset meets it")
     for c in final.get("comparisons", []):
         if any(not isinstance(c.get(k), list) or not c[k] or any(
                 not isinstance(s, str) or not s.strip() for s in c[k]) for k in ("arms", "varied", "held_fixed")):
@@ -135,7 +166,11 @@ def validate_final(final: dict[str, Any], reg) -> list[str]:
         if not isinstance(ref, str):
             errs.append("creative reference must be text")
             continue
-        ms = _ts_ms(ref)
+        is_copy = ref.lower().startswith("copy line:")
+        ms = [] if is_copy else _ts_ms(ref)
+        if ms is None:
+            errs.append("invalid video timestamp; use mm:ss or mm:ss.mmm, for example 00:04.800")
+            continue
         if ms:
             deliveries = {d.delivery_id: d.ad_id for d in reg.ctx.deliveries + reg.ctx.peer_deliveries}
             matched = [s for delivery, segments in reg.segments_seen.items() if deliveries.get(delivery) == ad
@@ -145,9 +180,13 @@ def validate_final(final: dict[str, Any], reg) -> list[str]:
                 t is not None and min(ms) <= t <= max(ms) for t in reg.viewed.get(ad, ())))
             if len(ms) > 2 or ms != sorted(ms) or not (from_segment or from_frames) or (
                     ad in reg.media_durations and max(ms) > reg.media_durations[ad]):
-                errs.append(f"use one timestamp or one range for the proposed edit, with matching evidence from {ad}; "
-                            "put other observed windows in the comparison finding")
-        elif ref.lower().startswith("copy line:"):
+                viewed = sorted(t for t in reg.viewed.get(ad, ()) if t is not None)
+                choices = [f"{s.segment_report_id} covers {_timecode(s.start_ms)}–{_timecode(s.end_ms)}" for s in matched]
+                if viewed:
+                    choices.append(f"cite {ad} for viewed frames such as " + ", ".join(map(_timecode, viewed[:4])))
+                evidence = "; ".join(choices) if choices else f"retrieve a matching segment or view frames for {ad}"
+                errs.append(f"use one timestamp or one range, in order, for {ad} whose source supports it: {evidence}")
+        elif is_copy:
             ad_record = reg.ctx.ads.get(sid)
             if ad_record is None:
                 ad_record = next((a for a in reg.ctx.peer_ads if a.ad_id == sid), None)
@@ -167,6 +206,12 @@ def validate_final(final: dict[str, Any], reg) -> list[str]:
         if tok not in reg.registry and tok not in known_ads and tok not in described_arms:
             errs.append(f"rationale mentions {tok} which was not retrieved for this case")
     funded = {a.ad_id for a in reg.solve_result.allocations} if reg.solve_result else set()
+    if EXACT_COPY_REQUEST.search(reg.ctx.request.question):
+        quotes = {item["ad_variant_id"] for item in final["creative_recommendations"]
+                  if isinstance(item.get("ad_variant_id"), str) and item.get("ad_variant_id") == item.get("source_id")
+                  and isinstance(item.get("reference"), str) and item["reference"].lower().startswith("copy line:")}
+        if missing := funded - quotes:
+            errs.append(f"include a sourced copy line and its message emphasis for each funded ad: {sorted(missing)}")
     for m in re.finditer(r"\b(?:fund|funded|book|use|keep|choose)\s+(ad_\d+)", rat, re.I):
         # A negated instruction ("do not fund ad_x") is not a recommendation.
         if re.search(r"\b(?:not|never|don't|cannot|can't|avoid|without)\s+$", rat[:m.start()], re.I):
@@ -276,13 +321,24 @@ def build_plan(reg, final: dict[str, Any] | None) -> Plan:
             comps.append(c)
         rationale = final.get("rationale", "")
     if res.reservations is not None:
-        rationale = _signed_reservation_rationale(res)
+        rationale = _signed_reservation_rationale(res, reg.ctx.request.incentive_cost or Decimal(0))
+    if BOOKING_EXPANSION.search(reg.ctx.request.question):
+        if res.reservations is not None or res.option_choice is not None:
+            rationale += " The indivisible booking terms do not authorize incremental spending."
+        elif res.allocations:
+            details = []
+            for (ad, scope), amount in funded_booking_headroom(reg.ctx, res.allocations, reg.limits()).items():
+                room = "no explicit cap" if amount is None else f"{amount:.2f} USD"
+                details.append(f"{ad} in {scope}: {room}")
+            rationale += " Additional spending room under current caps after these allocations is " + ", ".join(details) + "."
+        else:
+            rationale += " The plan has no funded booking to expand."
     return Plan(case_id=reg.case_id, allocations=tuple(res.allocations), unallocated=res.unallocated,
                 decision_metrics=dms, creative_recommendations=creative, comparisons=comps,
                 evidence_refs=refs, rationale=rationale)
 
 
-def _signed_reservation_rationale(result):
+def _signed_reservation_rationale(result, incentive):
     if result.option_choice is None:
         return (f"Keep {result.unallocated:.2f} USD unallocated. No applicable signed alternative "
                 "clears the settlement, budget and positive projected outcome or value checks.")
@@ -291,7 +347,8 @@ def _signed_reservation_rationale(result):
     for offer in result.reservations:
         detail = f"{offer.ad_id} at {offer.price:.2f} USD projects {offer.outcomes} qualifying outcomes"
         if offer.net_value is not None:
-            detail += f" and {offer.net_value:.2f} USD net contribution"
+            detail += (f" at {offer.contribution_per_outcome:.2f} USD contribution per outcome before the "
+                       f"{incentive:.2f} USD incentive, for {offer.net_value:.2f} USD net contribution")
         alternatives.append(detail)
     return (f"Book {chosen.ad_id} in {chosen.scope_id} at the signed {chosen.price:.2f} USD price "
             f"under {chosen.source_id}. The settled secondary rate clears the limit. "

@@ -45,3 +45,17 @@ def test_injection_does_not_create_policy():
 def test_malformed_types_reported_not_raised():
     pol, errs = parse_policy({"min_outcomes": "lots"}, "x", KNOWN)
     assert pol is None and errs and errs[0].startswith("schema:")
+
+
+def test_span_alone_cannot_justify_invented_test_prices_or_dates():
+    q = "Test both openings for $25 per arm."
+    raw = {"test": {"price_per_arm": 99}, "spans": {"test": q}}
+    _, errors = parse_policy(raw, q, KNOWN)
+    assert any("99" in message for message in errors)
+    raw["test"] = {"result_deadline": "17/99/2026"}
+    assert parse_policy(raw, q, KNOWN)[0] is None
+
+
+def test_explicit_confirmed_minimum_cannot_be_dropped():
+    _, errors = parse_policy({}, "Require at least 10 confirmed purchases.", KNOWN)
+    assert any("10 confirmed outcomes" in message for message in errors)

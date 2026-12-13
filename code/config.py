@@ -19,10 +19,11 @@ OUTPUT_HEADER = [
     "creative_recommendations_json", "comparisons_json", "evidence_refs_json", "rationale",
 ]
 
-# Ledger ceilings (USD) approved by the technical lead (decision D-004). Reserve ($6) is never auto-spent.
+# Ledger ceilings (USD) approved by the technical lead (decisions D-004, D-020 and D-023).
+# The $6 reserve is excluded from automatic spending.
 CEILINGS = {
-    "pilot": Decimal("0.50"),
-    "dev": Decimal("2.00"),
+    "pilot": Decimal("0.68"),
+    "dev": Decimal("1.82"),
     "final": Decimal("5.00"),
     "eval": Decimal("1.50"),
 }

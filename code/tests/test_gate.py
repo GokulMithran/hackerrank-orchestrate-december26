@@ -4,11 +4,13 @@ FP = {"model": "m", "code": "abc"}
 
 
 def traces(n, degraded=0, cost=0.004, fp=FP):
-    return [{"case_id": f"c{i}", "degraded": i < degraded, "cost_usd": cost, "fingerprint": fp} for i in range(n)]
+    return [{"case_id": f"c{i}", "degraded": i < degraded, "cost_usd": cost, "llm_calls": 2, "fingerprint": fp} for i in range(n)]
 
 
 def verdicts(n, crit=0, sem=0):
     return [{"case_id": f"c{i}", "critical_failures": ["C2: over"] if i < crit else [],
+             "verdict": "fail" if i < crit else "pass",
+             "semantic_verdict": "fail" if crit <= i < crit + sem else "pass",
              "semantic_notes": ["x"] if crit <= i < crit + sem else []} for i in range(n)]
 
 
@@ -46,3 +48,13 @@ def test_mixed_or_dirty_fingerprint_closes():
 def test_semantic_below_95_closes():
     cs = evaluate(traces(30), verdicts(30, sem=2), pytest_ok=True, sample_regression_ok=True, final_cases=500)
     assert by_name(cs)["semantic checks >= 95%"] is False
+
+
+def test_missing_semantic_judgments_and_unmatched_verdicts_close_gate():
+    review = verdicts(2)
+    for item in review:
+        item.pop("semantic_verdict")
+    review[0]["case_id"] = "other"
+    checks = by_name(evaluate(traces(2), review, pytest_ok=True, sample_regression_ok=True, final_cases=500))
+    assert checks["semantic checks >= 95%"] is False
+    assert checks["critical invariants 100%"] is False

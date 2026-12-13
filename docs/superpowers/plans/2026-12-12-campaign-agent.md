@@ -1,5 +1,9 @@
 # Campaign Allocation Agent Implementation Plan
 
+## Takeover sequence
+
+The original checklist below records the inherited plan. The takeover imported both work orders without altering their worktrees, corrected the production entry point, evidence association, temporal and financial handling, paid controls and evaluation, and ran the offline baseline on all 500 scored inputs. The takeover review records observed findings and their verification. Paid milestones require credentials, an authorized representative pilot, independent semantic review, matching release evidence and a verified spending estimate. Transcript packaging must wait for the active export to close.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Codex tasks are dispatched as work orders through `claudex-loop:codex-build`; Claude Code inspects every Codex result independently before merging.
 
 **Goal:** Produce a correct, evidence-grounded 500-row `output.csv` via a deterministic Python engine plus a bounded adaptive LLM tool loop, with an independent evaluator, cost ledger and submission artifacts, before 13 Dec 2026 11:00 UTC (16:30 IST internal target).

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
 import uuid
 from dataclasses import dataclass
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
@@ -42,8 +44,8 @@ def price_usage(model: str, usage: Usage) -> Decimal:
 
 
 def worst_case_cost(model: str, prompt_tokens: int, max_tokens: int) -> Decimal:
-    """Upper bound used for reservations: every prompt token uncached, all max_tokens used."""
-    return price_usage(model, Usage(input_tokens=prompt_tokens, output_tokens=max_tokens))
+    """Reserve as if every prompt token creates a five-minute cache entry."""
+    return price_usage(model, Usage(cache_creation_input_tokens=prompt_tokens, output_tokens=max_tokens))
 
 
 @dataclass(frozen=True)
@@ -69,7 +71,24 @@ class Ledger:
         self._open: dict[str, Reservation] = {}
         self._case: dict[tuple[str, str], Decimal] = {}
         self._tokens: dict[str, dict[str, int]] = {}
-        self._load()
+        self._lock_db = self.path.with_suffix(self.path.suffix + ".lock.sqlite")
+
+    @contextmanager
+    def _transaction(self):
+        # Keep the existing audit log and use SQLite only for its process-wide writer lock.
+        with self._lock:
+            conn = sqlite3.connect(self._lock_db, timeout=15)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._spent.clear()
+                self._calls.clear()
+                self._open.clear()
+                self._case.clear()
+                self._tokens.clear()
+                self._load()
+                yield
+            finally:
+                conn.close()
 
     # ------------------------------------------------------------ persistence
     def _load(self) -> None:
@@ -87,6 +106,8 @@ class Ledger:
                 r = self._open.pop(e["id"], None)
                 if r is not None:
                     self._add_case(r.run_class, r.case_id, -r.amount)
+                if e.get("released"):
+                    continue
                 rc = e["run_class"]
                 cost = Decimal(e["cost"])
                 self._spent[rc] = self._spent.get(rc, Decimal("0")) + cost
@@ -114,7 +135,9 @@ class Ledger:
     def reserve(self, run_class: str, case_id: str, amount: Decimal) -> Reservation:
         if run_class not in self.ceilings:
             raise BudgetExceeded(f"unknown run class {run_class!r}")
-        with self._lock:
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError("reservation must be finite and positive")
+        with self._transaction():
             rc_total = self._spent.get(run_class, Decimal("0")) + self._reserved(run_class) + amount
             if rc_total > self.ceilings[run_class]:
                 raise BudgetExceeded(f"{run_class} ceiling {self.ceilings[run_class]} would be exceeded ({rc_total})")
@@ -132,7 +155,7 @@ class Ledger:
 
     def settle(self, r: Reservation, usage: Usage, *, model: str) -> Decimal:
         cost = price_usage(model, usage)
-        with self._lock:
+        with self._transaction():
             if self._open.pop(r.id, None) is None:
                 raise ValueError(f"reservation {r.id} not open")
             self._add_case(r.run_class, r.case_id, cost - r.amount)
@@ -146,11 +169,13 @@ class Ledger:
                 tok[k] = tok.get(k, 0) + v
             self._append({"type": "settle", "id": r.id, "run_class": r.run_class, "case_id": r.case_id,
                           "model": model, "usage": u, "cost": str(cost)})
+            if cost > r.amount:
+                raise BudgetExceeded(f"provider usage exceeded the reservation for {r.case_id}")
         return cost
 
     def release(self, r: Reservation) -> None:
         """Cancel a reservation for a call that never reached the provider (no charge)."""
-        with self._lock:
+        with self._transaction():
             if self._open.pop(r.id, None) is not None:
                 self._add_case(r.run_class, r.case_id, -r.amount)
                 self._append({"type": "settle", "id": r.id, "run_class": r.run_class, "case_id": r.case_id,
@@ -158,7 +183,7 @@ class Ledger:
                 self._calls[r.run_class] = self._calls.get(r.run_class, 0)  # released calls are not counted
 
     def totals(self) -> dict[str, dict]:
-        with self._lock:
+        with self._transaction():
             out = {}
             for rc in self.ceilings:
                 out[rc] = {"spent": self._spent.get(rc, Decimal("0")), "reserved": self._reserved(rc),

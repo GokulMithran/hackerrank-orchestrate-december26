@@ -256,6 +256,8 @@ class ComparisonArm:
     primary: MetricValue
     secondary: SecondaryValue
     source_ids: tuple[str, ...]
+    poolable: bool = True
+    by_delivery: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -285,11 +287,24 @@ class Allocation:
 
 
 @dataclass(frozen=True)
+class ReservationProjection:
+    ad_id: str
+    scope_id: str
+    source_id: str
+    price: Decimal
+    outcomes: int
+    contribution_per_outcome: Optional[Decimal]
+    net_value: Optional[Decimal]
+
+
+@dataclass(frozen=True)
 class SolveResult:
     allocations: tuple[Allocation, ...]
     unallocated: Decimal
     notes: tuple[str, ...]
     option_choice: Optional[str] = None
+    booking_projection: tuple[BookingItem, ...] = ()
+    reservations: Optional[tuple[ReservationProjection, ...]] = None
 
 
 @dataclass(frozen=True)

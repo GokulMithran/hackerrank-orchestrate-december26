@@ -41,20 +41,25 @@ def evaluate(traces: list[dict], verdicts: list[dict], *, pytest_ok: bool, sampl
     conds: list[Cond] = []
     n = len(traces)
     conds.append(Cond("pilot traces present", n > 0, f"{n} traces"))
-    crit = [v for v in verdicts if v.get("critical_failures")]
-    conds.append(Cond("critical invariants 100%", bool(verdicts) and not crit,
+    trace_ids = {t.get("case_id") for t in traces}
+    verdict_ids = {v.get("case_id") for v in verdicts}
+    matched = n == len(trace_ids) == len(verdicts) == len(verdict_ids) and trace_ids == verdict_ids and None not in trace_ids
+    crit = [v for v in verdicts if v.get("critical_failures") != [] or v.get("verdict") not in {"pass", "degraded"}]
+    conds.append(Cond("critical invariants 100%", matched and bool(verdicts) and not crit,
                       f"{len(verdicts) - len(crit)}/{len(verdicts)} cases without critical failures"
                       + (f"; first: {crit[0]['case_id']}: {crit[0]['critical_failures'][0]}" if crit else "")))
-    sem_ok = sum(1 for v in verdicts if not v.get("semantic_notes"))
+    sem_ok = sum(1 for v in verdicts if v.get("semantic_verdict") == "pass")
     sem_rate = Decimal(sem_ok) / Decimal(len(verdicts)) if verdicts else Decimal(0)
     conds.append(Cond("semantic checks >= 95%", sem_rate >= MIN_SEMANTIC, f"{sem_rate:.3f}"))
     deg = sum(1 for t in traces if t.get("degraded"))
     fb = Decimal(deg) / Decimal(n) if n else Decimal(1)
     conds.append(Cond("pilot fallback <= 10%", fb <= MAX_FALLBACK, f"{deg}/{n} = {fb:.3f}"))
-    cost = sum((Decimal(str(t.get("cost_usd", 0))) for t in traces), Decimal(0))
+    costs = [Decimal(str(t.get("cost_usd", 0))) for t in traces]
+    measured = all(x.is_finite() and x >= 0 for x in costs) and all(t.get("llm_calls", 0) > 0 for t in traces)
+    cost = sum(costs, Decimal(0)) if measured else Decimal(0)
     per_case = cost / n if n else Decimal(0)
-    proj = (per_case * final_cases * RETRY_MARGIN).quantize(Decimal("0.01"))
-    conds.append(Cond("projected final cost <= $5", n > 0 and proj <= FINAL_CAP,
+    proj = per_case * final_cases * RETRY_MARGIN
+    conds.append(Cond("projected final cost <= $5", measured and cost > 0 and proj <= FINAL_CAP,
                       f"pilot ${cost:.4f} over {n} cases -> ${per_case:.5f}/case x {final_cases} x {RETRY_MARGIN} = ${proj}"))
     fps = {json.dumps(t.get("fingerprint"), sort_keys=True) for t in traces}
     dirty = any("+dirty" in (t.get("fingerprint") or {}).get("code", "") for t in traces)
@@ -64,6 +69,29 @@ def evaluate(traces: list[dict], verdicts: list[dict], *, pytest_ok: bool, sampl
     conds.append(Cond("sample regression passes or documented", sample_regression_ok, "see docs/sample_regression.md"))
     conds.append(Cond("no open critical defects", open_critical_defects == 0, f"{open_critical_defects} open"))
     return conds
+
+
+def check_final_evidence(evidence_path: Path, fingerprint: dict, final_cases: int, ledger) -> None:
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    if final_cases != 500 or evidence.get("final_fingerprint") != fingerprint:
+        raise ValueError("final run does not match the recorded release configuration")
+    traces = load_traces(Path(evidence["pilot_traces"]))
+    verdicts = json.loads(Path(evidence["pilot_verdicts"]).read_text(encoding="utf-8"))
+    conditions = evaluate(traces, verdicts, pytest_ok=evidence.get("tests_verified") is True,
+                          sample_regression_ok=evidence.get("sample_regression_verified") is True,
+                          final_cases=final_cases, open_critical_defects=evidence["open_critical_defects"])
+    comparable = {k: v for k, v in fingerprint.items() if k != "run_class"}
+    if any({k: v for k, v in t["fingerprint"].items() if k != "run_class"} != comparable
+           or t["fingerprint"].get("run_class") != "pilot" for t in traces):
+        raise ValueError("pilot configuration does not match the final run")
+    failed = [c.name for c in conditions if not c.ok]
+    if failed:
+        raise ValueError("final gate failed: " + ", ".join(failed))
+    totals = ledger.totals()
+    consumed = sum(v["spent"] + v["reserved"] for k, v in totals.items() if k in config.CEILINGS)
+    projected = sum((Decimal(str(t["cost_usd"])) for t in traces), Decimal(0)) * final_cases * RETRY_MARGIN / len(traces)
+    if ledger.global_ceiling - consumed < projected:
+        raise ValueError("remaining global budget is below the measured projection")
 
 
 def main(argv=None) -> int:

@@ -1,7 +1,13 @@
 import json
+from dataclasses import replace
 from decimal import Decimal
 
+import pytest
+
+from agent.fallback import fallback_plan
 from agent.loop import run_case
+from agent.tools import ToolRegistry
+from contracts.models import ToolResult
 from providers.fake import FakeProvider, reply, tool
 from tests.agent.stub_engine import StubEngine
 
@@ -123,7 +129,8 @@ def test_cross_asset_timestamp_rejected():
                          reply("", tool("submit_final", **FINAL_OK))])
     result = run_case("case_900", prov, eng)
     assert not result.degraded and not result.plan.creative_recommendations
-    assert any("matching evidence" in str(e.result_summary) for e in result.trace if e.kind == "validate")
+    assert any("retrieve a matching segment or view frames for ad_2" in str(e.result_summary)
+               for e in result.trace if e.kind == "validate")
 
 
 def test_repeated_tools_have_a_model_turn_limit():
@@ -283,3 +290,107 @@ def test_mid_sentence_recommendation_of_unfunded_ad_is_rejected_but_negation_is_
     prov = FakeProvider([reply("", tool("list_candidates")), reply("", tool("submit_policy", policy={})),
                          reply("", tool("submit_final", **ok))])
     assert not run_case("case_900", prov, StubEngine()).degraded
+
+
+@pytest.mark.parametrize("outcomes", [None, 0, 2])
+def test_follow_up_requires_a_settled_zero_count(outcomes):
+    class CohortEngine(StubEngine):
+        def candidates(self, ctx):
+            first, target = super().candidates(ctx)
+            return [first, replace(target, outcomes=outcomes,
+                                   primary=replace(target.primary, value=None, status="unavailable"))]
+
+    engine = CohortEngine("Recommend a follow-up creative test for ad_2 only if the current cohort has a settled count of zero.")
+    registry = ToolRegistry(engine, engine.load("case_900"))
+    assert registry.t_list_candidates().data["conditional_follow_up"]["settled_zero"] is (outcomes == 0)
+    assert registry.t_submit_policy({}).ok
+    proposal = dict(FINAL_OK, comparisons=[OPENING_PROPOSAL])
+    if outcomes == 0:
+        assert "include the requested follow-up" in registry.t_submit_final(**FINAL_OK).error
+        contradictory = dict(proposal, rationale="The engine funds ad_1. ad_2 has no cost per outcome and is not a settled zero.")
+        assert "cost per outcome is undefined" in registry.t_submit_final(**contradictory).error
+        assert registry.t_submit_final(**proposal).ok
+    else:
+        assert "omit the proposed test" in registry.t_submit_final(**proposal).error
+        assert registry.t_submit_final(**FINAL_OK).ok
+
+
+def test_current_handoff_requires_the_funded_delivery_window_and_current_limit():
+    engine = StubEngine("Check the portion that ran and the current placement handoff before buying the edit.")
+    context = engine.load("case_900")
+    registry = ToolRegistry(engine, context)
+    registry.t_list_candidates()
+    assert "retrieve the current approval" in registry.t_submit_policy({}).error
+    registry.t_get_limits()
+    assert "view the actual approved asset" in registry.t_submit_policy({}).error
+    registry.t_get_video_segments(context.deliveries[0].delivery_id)
+    registry.viewed["ad_1"] = {2000}
+    assert "inside its served window" in registry.t_submit_policy({}).error
+    registry.viewed["ad_1"] = {3500}
+    assert registry.t_submit_policy({}).ok
+    assert "cite the current placement approval" in registry.t_submit_final(**FINAL_OK).error
+    final = dict(FINAL_OK, evidence_notes=[{"source_id": "ad-limit_1", "detail": "The viewed cut clears the active cap."}])
+    assert registry.t_submit_final(**final).ok
+    fallback = fallback_plan(registry, "validation_failed")
+    assert not fallback.allocations and fallback.unallocated == context.request.budget
+
+
+def test_active_placement_has_two_bounded_media_calls_after_general_budget(monkeypatch):
+    engine = StubEngine("Which edit can go live under the current handoff?")
+    monkeypatch.setattr(ToolRegistry, "t_view_media", lambda self, ad_id, timestamps_ms=None: ToolResult(True, {}))
+    provider = FakeProvider([
+        reply("", tool("list_candidates"), tool("get_creative", ad_id="ad_1")),
+        reply("", tool("view_media", ad_id="ad_1"), tool("view_media", ad_id="ad_2"),
+              tool("view_media", ad_id="ad_1")),
+    ])
+    result = run_case("case_900", provider, engine, max_tool_calls=1)
+    media = [event.result_summary for event in result.trace if event.name == "view_media"]
+    assert [entry["ok"] for entry in media[:2]] == [True, True]
+    assert media[2] == "refused: tool budget exhausted"
+    assert any(event.result_summary == "refused: tool budget exhausted" for event in result.trace
+               if event.name == "get_creative")
+
+
+def test_booking_expansion_uses_rollout_instead_of_historical_spend():
+    engine = StubEngine("Which booking could still expand if more money were available?")
+    engine.limits = lambda ctx: []
+    wrong = dict(FINAL_OK, rationale="Fund ad_1. The current booking can expand by $27.")
+    provider = FakeProvider([reply("", tool("list_candidates")), reply("", tool("submit_policy", policy={})),
+                             reply("", tool("submit_final", **wrong)), reply("", tool("submit_final", **FINAL_OK))])
+    result = run_case("case_900", provider, engine)
+    assert not result.degraded
+    assert any("omit expansion or headroom claims" in str(event.result_summary) for event in result.trace)
+    assert "ad_1 in scope_1: 5.00 USD" in result.plan.rationale
+
+
+def test_malformed_video_timecode_is_rejected_and_retry_identifies_support():
+    engine = StubEngine()
+    context = engine.load("case_900")
+    registry = ToolRegistry(engine, context)
+    registry.t_list_candidates()
+    registry.t_get_video_segments(context.deliveries[0].delivery_id)
+    registry.viewed["ad_1"] = {3500}
+    registry.media_durations["ad_1"] = 5000
+    assert registry.t_submit_policy({}).ok
+    item = {"ad_variant_id": "ad_1", "element": "opening shot", "proposed_change": "Keep the opening",
+            "source_id": "video-segment_5", "reference": "03:800"}
+    final = dict(FINAL_OK, creative_recommendations=[item])
+    assert "invalid video timestamp" in registry.t_submit_final(**final).error
+    item["reference"] = "00:02.000–00:03.800"
+    error = registry.t_submit_final(**final).error
+    assert "video-segment_5 covers 00:03.000–00:04.000" in error
+    assert "cite ad_1 for viewed frames such as 00:03.500" in error
+    item["reference"] = "00:03.800"
+    assert registry.t_submit_final(**final).ok
+
+
+def test_explicit_actual_copy_request_requires_grounded_selected_ad_quote():
+    engine = StubEngine("Pull the actual copy and cost per outcome for the booking.")
+    registry = ToolRegistry(engine, engine.load("case_900"))
+    registry.t_list_candidates()
+    assert registry.t_submit_policy({}).ok
+    assert "include a sourced copy line" in registry.t_submit_final(**FINAL_OK).error
+    registry.t_get_creative("ad_1")
+    item = {"ad_variant_id": "ad_1", "element": "copy", "proposed_change": "Keep the app ordering instruction",
+            "source_id": "ad_1", "reference": "Copy line: Order ahead in the app."}
+    assert registry.t_submit_final(**dict(FINAL_OK, creative_recommendations=[item])).ok

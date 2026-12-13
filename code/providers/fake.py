@@ -29,7 +29,7 @@ class FakeProvider:
     def estimate_input_tokens(self, system, messages, tools) -> int:
         return 0
 
-    def complete(self, *, system, messages, tools, max_tokens, run_class, case_id) -> LLMResponse:
+    def complete(self, *, system, messages, tools, max_tokens, run_class, case_id, deadline=None) -> LLMResponse:
         self.calls.append({"messages": [dict(m) for m in messages], "tools": [t["name"] for t in tools]})
         if not self.script:
             raise RuntimeError("fake provider script exhausted")

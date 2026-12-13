@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from threading import local
 from typing import Any, Protocol
 
 import config
@@ -28,9 +29,15 @@ class Engine:
     """Production facade binding to code/engine/* (implemented in WO-1)."""
 
     def __init__(self, data_dir: Path = config.DATA_DIR):
-        from engine import db
         self.data_dir = data_dir
-        self.conn = db.connect(data_dir)
+        self._workers = local()
+
+    @property
+    def conn(self):
+        from engine import db
+        if not hasattr(self._workers, "connection"):
+            self._workers.connection = db.connect(self.data_dir)
+        return self._workers.connection
 
     def load(self, case_id):
         from engine import db

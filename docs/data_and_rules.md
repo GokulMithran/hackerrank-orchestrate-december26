@@ -71,3 +71,11 @@ Measured: 0 orphan deliveries, 0 orphan ads, every case has ≥1 scope and ≥1 
 | A3 | Brief vs. request conflict | Request wins (it is the scored decision); record the conflict in the trace |
 | A4 | Pair gist (Pair env, `transcript.zip` + `agent-traces.json`) vs. repo SUBMISSION.md (`chat_transcript.zip` with `log.txt` + `agent-trace.zip`) | Follow the repo and the official help page, which agree |
 | A5 | Allocation granularity (whole dollars vs cents) | Use integer dollars if samples confirm; else cents (VERIFY) |
+
+## Takeover corrections verified on the checkout
+
+The historical counts above remain as discovery notes. The current checkout has 28 MP4 files and 60 JPEG files. Of 80 distinct non-empty catalog paths, 77 resolve relative to dataset. There are 18 non-null capacity records, 17 of which are explicitly zero. The remaining record has both 12 available units and a USD 55 monetary cap.
+
+Cases bind client delivery via case scope and campaign. Peer delivery must be on the campaign's linked peer scope. Comparison membership is a whole-comparison check over recorded deliveries and dates. An arm label alone is not a globally unique source key. When recorded assignments cannot rule out overlapping or incompatible cohorts, keep delivery-level results and leave pooled results unavailable.
+
+Budget arithmetic is exact to cents. A pending secondary numerator leaves the rate and limit verdict unknown and can still carry a known denominator. See the takeover review for the observed 12-case regression and its verified correction.

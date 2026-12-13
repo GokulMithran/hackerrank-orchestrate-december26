@@ -72,6 +72,17 @@ def test_persists_across_instances(tmp_path):
     assert led2.totals()["dev"]["calls"] == 1
 
 
+def test_existing_instances_share_budget_and_releases_survive_restart(tmp_path):
+    first = make(tmp_path, per_case=Decimal("1"))
+    second = make(tmp_path, per_case=Decimal("1"))
+    reservation = first.reserve("pilot", "c1", Decimal("0.40"))
+    with pytest.raises(BudgetExceeded):
+        second.reserve("pilot", "c2", Decimal("0.20"))
+    first.release(reservation)
+    assert second.totals()["pilot"]["calls"] == 0
+    second.reserve("pilot", "c2", Decimal("0.20"))
+
+
 def test_unsettled_reservation_counts_after_restart(tmp_path):
     led = make(tmp_path, per_case=Decimal("1"))
     led.reserve("pilot", "c1", Decimal("0.45"))     # crash before settle

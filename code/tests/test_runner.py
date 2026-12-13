@@ -65,6 +65,17 @@ def test_partial_trace_write_is_not_resumed(tmp_path):
     assert calls == ["case_1"]
 
 
+def test_source_fingerprint_tracks_dirty_content(tmp_path, monkeypatch):
+    import config
+    from runner import code_revision
+    source = tmp_path / "main.py"
+    monkeypatch.setattr(config, "CODE_DIR", tmp_path)
+    source.write_text("x = 1\n", encoding="utf-8")
+    before = code_revision()
+    source.write_text("x = 2\n", encoding="utf-8")
+    assert code_revision() != before
+
+
 def test_write_output_roundtrips_quotes_and_newlines(tmp_path):
     import csv as _csv
     import config

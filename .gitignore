@@ -14,3 +14,7 @@ __pycache__/
 .venv/
 .serena/
 .claude/settings.local.json
+/.codex-deps/
+/.codex-audit-test*/
+/.takeover/
+/code/traces/*/

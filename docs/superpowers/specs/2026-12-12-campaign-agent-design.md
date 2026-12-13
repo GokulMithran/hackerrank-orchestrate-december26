@@ -1,6 +1,12 @@
 # Campaign Allocation Agent — Design (Option A, modified)
 
-Status: draft for technical-lead review, 2026-12-12. No product code, no paid API calls yet.
+## Takeover implementation status
+
+The takeover preserved the hybrid boundary and integrated both work orders in the submission checkout. Python owns money and dates. The model chooses investigative tool calls and submits typed policy and explanatory content. Worker-local SQLite connections, complete comparison association checks, assignment audit handling, asset-specific evidence, cent precision, bounded model turns, cross-process spend reservations and content-based checkpoint compatibility supersede the draft details below. D-010 through D-014 record the evidence and trade-offs.
+
+The evaluator reconstructs source metrics independently, emits one deterministic verdict per case and accepts separate evidence-based semantic judgments. Offline cases use the deterministic engine and carry degraded traces. The paid full CLI requires release evidence and matching configuration before dispatch. Paid pilots and the archived v9 full run have measured results in the takeover review. Prompt v10 added active placement approval, served-window checks and an explicit settled-zero follow-up check. Prompt v11 added deterministic post-rollout headroom and two optional frame calls for current signed placement reviews. Prompt v12 validates whole timestamp tokens, gives the exactly supported sources during revision, and checks for a grounded copy line when explicitly requested for a funded creative. D-018 through D-024 describe the changes, verified results and current ceilings. The v12 fingerprint awaits live qualification.
+
+The numbered design history below reflects the draft prepared for review on 2026-12-12.
 Companion: `docs/data_and_rules.md` (schema, temporal rules T1–T6, business rules B1–B14, ambiguities A1–A5). Decisions: `docs/decision_log.md`.
 
 ## 0. Verified facts that shape this design (checked 2026-12-12 ~14:15 UTC)

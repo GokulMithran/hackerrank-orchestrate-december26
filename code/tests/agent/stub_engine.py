@@ -46,8 +46,10 @@ class StubEngine:
         self.solve_calls = 0
 
     def load(self, case_id):
-        return Ctx(self.req, self.scopes, [Delivery("delivery_ad_1_scope_1", "scope_1", "ad_1", date(2026, 5, 26), 1000, 50, 60, 300, D(60))],
-                   self.ads)
+        deliveries = [Delivery(f"delivery_{ad}_scope_1", "scope_1", ad, date(2026, 5, 26),
+                               1000, 50, 60, 300, spend)
+                      for ad, spend in (("ad_1", D(60)), ("ad_2", D(50)))]
+        return Ctx(self.req, self.scopes, deliveries, self.ads)
 
     def brief(self, ctx):
         return "Brief text"

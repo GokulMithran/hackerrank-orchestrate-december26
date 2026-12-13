@@ -3,11 +3,12 @@
 - Reserves worst-case cost before every call; settles with actual usage afterwards.
 - Prompt caching: top-level automatic cache_control (system + tools + stable prefix).
 - Adaptive thinking with configurable effort (default "low" to control cost).
-- The SDK retries 429/5xx/timeouts itself (max_retries); we do not stack another retry loop here.
+- Retries have separate reservations. Unknown outcomes remain reserved.
 """
 from __future__ import annotations
 
 import os
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -18,56 +19,59 @@ from providers.ledger import Ledger, worst_case_cost
 
 class AnthropicProvider:
     def __init__(self, ledger: Ledger, model: str = config.MODEL_ID, effort: str = None,
-                 timeout_s: float = 60.0, max_retries: int = 2):
+                 timeout_s: float = 12.0, max_retries: int = 1):
         import anthropic  # imported lazily so offline runs need no SDK/credentials
 
         if model not in config.PRICES:
             raise ValueError(f"no verified price for model {model!r}; refusing to run unpriced calls")
         self._anthropic = anthropic
-        self.client = anthropic.Anthropic(timeout=timeout_s, max_retries=max_retries)
+        self.client = anthropic.Anthropic(timeout=timeout_s, max_retries=0)
+        self.timeout_s = timeout_s
+        self.max_retries = max_retries
         self.ledger = ledger
         self.model = model
         self.effort = effort or os.environ.get("AGENT_EFFORT", "low")
         self.capabilities = Capabilities(model=model, vision=True, tools=True, max_context=100_000)
 
-    def estimate_input_tokens(self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
-        """Cheap local upper-ish estimate (chars/3 + 1.6k per image); used only for reservations."""
-        chars = len(system) + sum(len(str(t)) for t in tools)
-        images = 0
-        for m in messages:
-            c = m.get("content")
-            if isinstance(c, str):
-                chars += len(c)
-            else:
-                for b in c or []:
-                    b = b if isinstance(b, dict) else getattr(b, "model_dump", lambda **_: {})()
-                    if b.get("type") == "image":
-                        images += 1
-                    else:
-                        chars += len(str(b))
-        return chars // 3 + images * 1600 + 600
+    def estimate_input_tokens(self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                              *, timeout=None) -> int:
+        params = {"model": self.model, "system": system, "messages": messages, "timeout": timeout or self.timeout_s}
+        if tools:
+            params["tools"] = tools
+        return self.client.messages.count_tokens(**params).input_tokens
 
     def complete(self, *, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                 max_tokens: int, run_class: str, case_id: str) -> LLMResponse:
-        est = self.estimate_input_tokens(system, messages, tools)
-        reservation = self.ledger.reserve(run_class, case_id, worst_case_cost(self.model, est, max_tokens))
-        try:
-            resp = self.client.messages.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                system=system,
-                messages=messages,
-                tools=tools or self._anthropic.NOT_GIVEN,
-                thinking={"type": "adaptive"},
-                output_config={"effort": self.effort},
-                cache_control={"type": "ephemeral"},
-            )
-        except Exception:
-            # If the request may have been billed we cannot know usage; keep the conservative reservation
-            # by settling at the reserved amount only when the API returned an error after processing.
-            # Connection errors before processing are released (no charge).
-            self.ledger.release(reservation)
-            raise
+                 max_tokens: int, run_class: str, case_id: str, deadline: float | None = None) -> LLMResponse:
+        def remaining():
+            timeout = self.timeout_s if deadline is None else min(self.timeout_s, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("case deadline reached")
+            return timeout
+
+        count = self.estimate_input_tokens(system, messages, tools, timeout=remaining())
+        upper = count + max(1024, (count + 9) // 10)
+        if upper + max_tokens > self.capabilities.max_context:
+            raise ValueError("provider context budget exceeded")
+        maximum = worst_case_cost(self.model, upper, max_tokens)
+        params = dict(model=self.model, max_tokens=max_tokens, system=system, messages=messages,
+                      thinking={"type": "adaptive"}, output_config={"effort": self.effort},
+                      cache_control={"type": "ephemeral", "ttl": "5m"})
+        if tools:
+            params["tools"] = tools
+        for attempt in range(self.max_retries + 1):
+            timeout = remaining()
+            reservation = self.ledger.reserve(run_class, case_id, maximum)
+            try:
+                resp = self.client.messages.create(**params, timeout=timeout)
+                break
+            except self._anthropic.APIError as exc:
+                status = getattr(exc, "status_code", None)
+                if status in (400, 401, 403, 404, 413, 422, 429):
+                    self.ledger.release(reservation)
+                retryable = status in (429, 500, 502, 503, 504, 529) or status is None
+                if not retryable or attempt >= self.max_retries:
+                    raise
+                time.sleep(min(remaining(), 0.5 * 2**attempt))
         u = resp.usage
         usage = Usage(
             input_tokens=u.input_tokens or 0,
